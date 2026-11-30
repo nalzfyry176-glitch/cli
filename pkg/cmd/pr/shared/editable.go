@@ -2,6 +2,7 @@ package shared
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/gh"
@@ -21,7 +22,16 @@ type Editable struct {
 	Labels             EditableSlice
 	Projects           EditableProjects
 	Milestone          EditableString
+	IssueType          EditableString
+	IssueTypeNameToID  map[string]string
 	Metadata           api.RepoMetadataResult
+
+	// TODO ApiActorsSupported
+	// ApiActorsSupported indicates the host supports actor-based APIs (github.com, ghe.com).
+	// When true, mutations use logins directly instead of resolving node IDs.
+	// Remove this flag (and collapse to actor-only paths) once GHES supports
+	// replaceActorsForAssignable and requestReviewsByLogin mutations.
+	ApiActorsSupported bool
 }
 
 type EditableString struct {
@@ -29,6 +39,10 @@ type EditableString struct {
 	Default string
 	Options []string
 	Edited  bool
+	// Selectable controls whether the interactive survey offers this
+	// field as one of the things the user can choose to edit. Flag-only
+	// fields leave it false.
+	Selectable bool
 }
 
 type EditableSlice struct {
@@ -38,15 +52,16 @@ type EditableSlice struct {
 	Default []string
 	Options []string
 	Edited  bool
-	Allowed bool
+	// Selectable controls whether the interactive survey offers this
+	// field as one of the things the user can choose to edit. Flag-only
+	// fields leave it false.
+	Selectable bool
 }
 
 // EditableAssignees is a special case of EditableSlice.
-// It contains a flag to indicate whether the assignees are actors or not.
 type EditableAssignees struct {
 	EditableSlice
-	ActorAssignees bool
-	DefaultLogins  []string // For disambiguating actors from display names
+	DefaultLogins []string // For disambiguating actors from display names
 }
 
 // EditableReviewers is a special case of EditableSlice.
@@ -70,7 +85,8 @@ func (e Editable) Dirty() bool {
 		e.Assignees.Edited ||
 		e.Labels.Edited ||
 		e.Projects.Edited ||
-		e.Milestone.Edited
+		e.Milestone.Edited ||
+		e.IssueType.Edited
 }
 
 func (e Editable) TitleValue() *string {
@@ -95,22 +111,8 @@ func (e Editable) AssigneeIds(client *api.Client, repo ghrepo.Interface) (*[]str
 	// If assignees came in from command line flags, we need to
 	// curate the final list of assignees from the default list.
 	if len(e.Assignees.Add) != 0 || len(e.Assignees.Remove) != 0 {
-		meReplacer := NewMeReplacer(client, repo.RepoHost())
-		copilotReplacer := NewCopilotReplacer(true)
-
-		replaceSpecialAssigneeNames := func(value []string) ([]string, error) {
-			replaced, err := meReplacer.ReplaceSlice(value)
-			if err != nil {
-				return nil, err
-			}
-
-			// Only suppported for actor assignees.
-			if e.Assignees.ActorAssignees {
-				replaced = copilotReplacer.ReplaceSlice(replaced)
-			}
-
-			return replaced, nil
-		}
+		// TODO ApiActorsSupported
+		replacer := NewSpecialAssigneeReplacer(client, repo.RepoHost(), e.ApiActorsSupported, true)
 
 		assigneeSet := set.NewStringSet()
 
@@ -122,19 +124,20 @@ func (e Editable) AssigneeIds(client *api.Client, repo ghrepo.Interface) (*[]str
 		// So, we need to add the default logins here instead of the DisplayNames.
 		// Otherwise, the value the user provided won't be found in the
 		// set to be added or removed, causing unexpected behavior.
-		if e.Assignees.ActorAssignees {
+		// TODO ApiActorsSupported
+		if e.ApiActorsSupported {
 			assigneeSet.AddValues(e.Assignees.DefaultLogins)
 		} else {
 			assigneeSet.AddValues(e.Assignees.Default)
 		}
 
-		add, err := replaceSpecialAssigneeNames(e.Assignees.Add)
+		add, err := replacer.ReplaceSlice(e.Assignees.Add)
 		if err != nil {
 			return nil, err
 		}
 		assigneeSet.AddValues(add)
 
-		remove, err := replaceSpecialAssigneeNames(e.Assignees.Remove)
+		remove, err := replacer.ReplaceSlice(e.Assignees.Remove)
 		if err != nil {
 			return nil, err
 		}
@@ -144,6 +147,70 @@ func (e Editable) AssigneeIds(client *api.Client, repo ghrepo.Interface) (*[]str
 	}
 	a, err := e.Metadata.MembersToIDs(e.Assignees.Value)
 	return &a, err
+}
+
+// AssigneeLogins computes the final list of assignee logins from the current
+// defaults plus any Add/Remove operations. Unlike AssigneeIds, this does not
+// resolve logins to node IDs, and is used on github.com where the
+// ReplaceActorsForAssignable mutation accepts logins directly.
+func (e Editable) AssigneeLogins(client *api.Client, repo ghrepo.Interface) ([]string, error) {
+	if !e.Assignees.Edited {
+		return nil, nil
+	}
+
+	if len(e.Assignees.Add) != 0 || len(e.Assignees.Remove) != 0 {
+		replacer := NewSpecialAssigneeReplacer(client, repo.RepoHost(), true, true)
+
+		assigneeSet := set.NewStringSet()
+		assigneeSet.AddValues(e.Assignees.DefaultLogins)
+
+		add, err := replacer.ReplaceSlice(e.Assignees.Add)
+		if err != nil {
+			return nil, err
+		}
+		assigneeSet.AddValues(add)
+
+		remove, err := replacer.ReplaceSlice(e.Assignees.Remove)
+		if err != nil {
+			return nil, err
+		}
+		assigneeSet.RemoveValues(remove)
+
+		e.Assignees.Value = assigneeSet.ToSlice()
+	}
+
+	return e.Assignees.Value, nil
+}
+
+// SpecialAssigneeReplacer expands special assignee names (@me, Copilot actors)
+// in login slices. Use NewSpecialAssigneeReplacer to create one.
+type SpecialAssigneeReplacer struct {
+	meReplacer      *MeReplacer
+	copilotReplacer *CopilotReplacer
+	actorAssignees  bool
+}
+
+// NewSpecialAssigneeReplacer creates a replacer that expands @me and (when
+// actorAssignees is true) Copilot actor names in assignee slices.
+// copilotUseLogin controls whether Copilot actors are replaced with their
+// login (true) or display name (false, used for web mode).
+func NewSpecialAssigneeReplacer(client *api.Client, host string, actorAssignees bool, copilotUseLogin bool) *SpecialAssigneeReplacer {
+	return &SpecialAssigneeReplacer{
+		meReplacer:      NewMeReplacer(client, host),
+		copilotReplacer: NewCopilotReplacer(copilotUseLogin),
+		actorAssignees:  actorAssignees,
+	}
+}
+
+func (r *SpecialAssigneeReplacer) ReplaceSlice(logins []string) ([]string, error) {
+	replaced, err := r.meReplacer.ReplaceSlice(logins)
+	if err != nil {
+		return nil, err
+	}
+	if r.actorAssignees {
+		replaced = r.copilotReplacer.ReplaceSlice(replaced)
+	}
+	return replaced, nil
 }
 
 // ProjectIds returns a slice containing IDs of projects v1 that the issue or a PR has to be linked to.
@@ -224,14 +291,19 @@ func (e Editable) MilestoneId() (*string, error) {
 // go routines. Fields that would be mutated will be copied.
 func (e *Editable) Clone() Editable {
 	return Editable{
-		Title:     e.Title.clone(),
-		Body:      e.Body.clone(),
-		Base:      e.Base.clone(),
-		Reviewers: e.Reviewers.clone(),
-		Assignees: e.Assignees.clone(),
-		Labels:    e.Labels.clone(),
-		Projects:  e.Projects.clone(),
-		Milestone: e.Milestone.clone(),
+		Title:              e.Title.clone(),
+		Body:               e.Body.clone(),
+		Base:               e.Base.clone(),
+		Reviewers:          e.Reviewers.clone(),
+		ReviewerSearchFunc: e.ReviewerSearchFunc,
+		Assignees:          e.Assignees.clone(),
+		AssigneeSearchFunc: e.AssigneeSearchFunc,
+		Labels:             e.Labels.clone(),
+		Projects:           e.Projects.clone(),
+		Milestone:          e.Milestone.clone(),
+		IssueType:          e.IssueType.clone(),
+		IssueTypeNameToID:  e.IssueTypeNameToID,
+		ApiActorsSupported: e.ApiActorsSupported,
 		// Shallow copy since no mutation.
 		Metadata: e.Metadata,
 	}
@@ -239,9 +311,10 @@ func (e *Editable) Clone() Editable {
 
 func (es *EditableString) clone() EditableString {
 	return EditableString{
-		Value:   es.Value,
-		Default: es.Default,
-		Edited:  es.Edited,
+		Value:      es.Value,
+		Default:    es.Default,
+		Edited:     es.Edited,
+		Selectable: es.Selectable,
 		// Shallow copies since no mutation.
 		Options: es.Options,
 	}
@@ -249,8 +322,8 @@ func (es *EditableString) clone() EditableString {
 
 func (es *EditableSlice) clone() EditableSlice {
 	cpy := EditableSlice{
-		Edited:  es.Edited,
-		Allowed: es.Allowed,
+		Edited:     es.Edited,
+		Selectable: es.Selectable,
 		// Shallow copies since no mutation.
 		Options: es.Options,
 		// Copy mutable string slices.
@@ -268,9 +341,8 @@ func (es *EditableSlice) clone() EditableSlice {
 
 func (ea *EditableAssignees) clone() EditableAssignees {
 	return EditableAssignees{
-		EditableSlice:  ea.EditableSlice.clone(),
-		ActorAssignees: ea.ActorAssignees,
-		DefaultLogins:  ea.DefaultLogins,
+		EditableSlice: ea.EditableSlice.clone(),
+		DefaultLogins: ea.DefaultLogins,
 	}
 }
 
@@ -360,14 +432,7 @@ func EditFieldsSurvey(p EditPrompter, editable *Editable, editorCommand string) 
 			return err
 		}
 		for _, prev := range editable.Labels.Default {
-			var found bool
-			for _, selected := range editable.Labels.Add {
-				if prev == selected {
-					found = true
-					break
-				}
-			}
-			if !found {
+			if !slices.Contains(editable.Labels.Add, prev) {
 				editable.Labels.Remove = append(editable.Labels.Remove, prev)
 			}
 		}
@@ -385,6 +450,16 @@ func EditFieldsSurvey(p EditPrompter, editable *Editable, editorCommand string) 
 			return err
 		}
 	}
+	if editable.IssueType.Edited {
+		if len(editable.IssueType.Options) > 0 {
+			var selected int
+			selected, err = p.Select("Type", editable.IssueType.Default, editable.IssueType.Options)
+			if err != nil {
+				return err
+			}
+			editable.IssueType.Value = editable.IssueType.Options[selected]
+		}
+	}
 	confirm, err := p.Confirm("Submit?", true)
 	if err != nil {
 		return err
@@ -397,44 +472,42 @@ func EditFieldsSurvey(p EditPrompter, editable *Editable, editorCommand string) 
 }
 
 func FieldsToEditSurvey(p EditPrompter, editable *Editable) error {
-	contains := func(s []string, str string) bool {
-		for _, v := range s {
-			if v == str {
-				return true
-			}
-		}
-		return false
-	}
-
 	opts := []string{"Title", "Body"}
-	if editable.Reviewers.Allowed {
+	if editable.Reviewers.Selectable {
 		opts = append(opts, "Reviewers")
 	}
-	opts = append(opts, "Assignees", "Labels", "Projects", "Milestone")
+	opts = append(opts, "Assignees", "Labels")
+	if editable.IssueType.Selectable {
+		opts = append(opts, "Type")
+	}
+	opts = append(opts, "Projects", "Milestone")
 	results, err := multiSelectSurvey(p, "What would you like to edit?", []string{}, opts)
 	if err != nil {
 		return err
 	}
 
-	if contains(results, "Title") {
+	if slices.Contains(results, "Title") {
 		editable.Title.Edited = true
 	}
-	if contains(results, "Body") {
+	if slices.Contains(results, "Body") {
 		editable.Body.Edited = true
 	}
-	if contains(results, "Reviewers") {
+	if slices.Contains(results, "Reviewers") {
 		editable.Reviewers.Edited = true
 	}
-	if contains(results, "Assignees") {
+	if slices.Contains(results, "Assignees") {
 		editable.Assignees.Edited = true
 	}
-	if contains(results, "Labels") {
+	if slices.Contains(results, "Labels") {
 		editable.Labels.Edited = true
 	}
-	if contains(results, "Projects") {
+	if slices.Contains(results, "Type") {
+		editable.IssueType.Edited = true
+	}
+	if slices.Contains(results, "Projects") {
 		editable.Projects.Edited = true
 	}
-	if contains(results, "Milestone") {
+	if slices.Contains(results, "Milestone") {
 		editable.Milestone.Edited = true
 	}
 
@@ -470,24 +543,24 @@ func FetchOptions(client *api.Client, repo ghrepo.Interface, editable *Editable,
 		if len(editable.Assignees.Add) == 0 && len(editable.Assignees.Remove) == 0 && editable.AssigneeSearchFunc == nil {
 			fetchAssignees = true
 		}
-		// However, if we have Add/Remove operations (non-interactive flow),
-		// we do need to fetch the assignees.
-		// TODO: KW noninteractive assignees need to migrate to directly use
-		// new logins input with ReplaceActorsForAssignable to prevent fetching.
-		if len(editable.Assignees.Add) > 0 || len(editable.Assignees.Remove) > 0 {
+		// For non-interactive Add/Remove operations, we only need to fetch assignees
+		// on GHES where ID resolution is required. On github.com (ApiActorsSupported),
+		// logins are passed directly to the mutation.
+		// TODO ApiActorsSupported
+		if (len(editable.Assignees.Add) > 0 || len(editable.Assignees.Remove) > 0) && !editable.ApiActorsSupported {
 			fetchAssignees = true
 		}
 	}
 
 	input := api.RepoMetadataInput{
-		Reviewers:      fetchReviewers,
-		TeamReviewers:  teamReviewers,
-		Assignees:      fetchAssignees,
-		ActorAssignees: editable.Assignees.ActorAssignees,
-		Labels:         editable.Labels.Edited,
-		ProjectsV1:     editable.Projects.Edited && projectV1Support == gh.ProjectsV1Supported,
-		ProjectsV2:     editable.Projects.Edited,
-		Milestones:     editable.Milestone.Edited,
+		Reviewers:          fetchReviewers,
+		TeamReviewers:      teamReviewers,
+		Assignees:          fetchAssignees,
+		ApiActorsSupported: editable.ApiActorsSupported,
+		Labels:             editable.Labels.Edited,
+		ProjectsV1:         editable.Projects.Edited && projectV1Support == gh.ProjectsV1Supported,
+		ProjectsV2:         editable.Projects.Edited,
+		Milestones:         editable.Milestone.Edited,
 	}
 	metadata, err := api.RepoMetadata(client, repo, input)
 	if err != nil {
@@ -524,7 +597,8 @@ func FetchOptions(client *api.Client, repo ghrepo.Interface, editable *Editable,
 
 	editable.Metadata = *metadata
 	editable.Reviewers.Options = append(users, teams...)
-	if editable.Assignees.ActorAssignees {
+	// TODO ApiActorsSupported
+	if editable.ApiActorsSupported {
 		editable.Assignees.Options = actors
 	} else {
 		editable.Assignees.Options = users
@@ -532,6 +606,21 @@ func FetchOptions(client *api.Client, repo ghrepo.Interface, editable *Editable,
 	editable.Labels.Options = labels
 	editable.Projects.Options = projects
 	editable.Milestone.Options = milestones
+
+	// Fetch issue types if editing type
+	if editable.IssueType.Edited {
+		issueTypes, err := api.RepoIssueTypes(client, repo)
+		if err == nil {
+			typeNames := make([]string, len(issueTypes))
+			ids := make(map[string]string, len(issueTypes))
+			for i, t := range issueTypes {
+				typeNames[i] = t.Name
+				ids[t.Name] = t.ID
+			}
+			editable.IssueType.Options = typeNames
+			editable.IssueTypeNameToID = ids
+		}
+	}
 
 	return nil
 }
@@ -566,4 +655,51 @@ func milestoneSurvey(p EditPrompter, title string, opts []string) (result string
 
 	result = opts[selected]
 	return
+}
+
+// AssigneeSearchFunc returns a search function for MultiSelectWithSearch that
+// dynamically fetches assignable actors for the given assignable (Issue/PR) node ID.
+func AssigneeSearchFunc(apiClient *api.Client, repo ghrepo.Interface, assignableID string) func(string) prompter.MultiSelectSearchResult {
+	return func(input string) prompter.MultiSelectSearchResult {
+		actors, count, err := api.SuggestedAssignableActors(apiClient, repo, assignableID, input)
+		if err != nil {
+			return prompter.MultiSelectSearchResult{Err: err}
+		}
+		return actorsToSearchResult(actors, count)
+	}
+}
+
+// RepoAssigneeSearchFunc returns a search function for MultiSelectWithSearch that
+// dynamically fetches assignable actors at the repository level. Used during create
+// flows where no issue/PR node ID exists yet.
+func RepoAssigneeSearchFunc(apiClient *api.Client, repo ghrepo.Interface) func(string) prompter.MultiSelectSearchResult {
+	return func(input string) prompter.MultiSelectSearchResult {
+		actors, count, err := api.SearchRepoAssignableActors(apiClient, repo, input)
+		if err != nil {
+			return prompter.MultiSelectSearchResult{Err: err}
+		}
+		return actorsToSearchResult(actors, count)
+	}
+}
+
+func actorsToSearchResult(actors []api.AssignableActor, totalCount int) prompter.MultiSelectSearchResult {
+	logins := make([]string, 0, len(actors))
+	displayNames := make([]string, 0, len(actors))
+
+	for _, a := range actors {
+		if a.Login() == "" {
+			continue
+		}
+		logins = append(logins, a.Login())
+		if a.DisplayName() != "" {
+			displayNames = append(displayNames, a.DisplayName())
+		} else {
+			displayNames = append(displayNames, a.Login())
+		}
+	}
+	return prompter.MultiSelectSearchResult{
+		Keys:        logins,
+		Labels:      displayNames,
+		MoreResults: totalCount,
+	}
 }

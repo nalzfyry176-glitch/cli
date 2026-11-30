@@ -110,6 +110,7 @@ func TestClientAuthenticatedCommand(t *testing.T) {
 }
 
 func TestClientRemotes(t *testing.T) {
+	IsolateConfig(t)
 	tempDir := t.TempDir()
 	initRepo(t, tempDir)
 	gitDir := filepath.Join(tempDir, ".git")
@@ -149,6 +150,7 @@ func TestClientRemotes(t *testing.T) {
 }
 
 func TestClientRemotes_no_resolved_remote(t *testing.T) {
+	IsolateConfig(t)
 	tempDir := t.TempDir()
 	initRepo(t, tempDir)
 	gitDir := filepath.Join(tempDir, ".git")
@@ -708,6 +710,7 @@ func createCommitsCommandContext(t *testing.T, testData stubbedCommitsCommandDat
 }
 
 func TestClientLastCommit(t *testing.T) {
+	IsolateConfig(t)
 	client := Client{
 		RepoDir: "./fixtures/simple.git",
 	}
@@ -718,6 +721,7 @@ func TestClientLastCommit(t *testing.T) {
 }
 
 func TestClientCommitBody(t *testing.T) {
+	IsolateConfig(t)
 	client := Client{
 		RepoDir: "./fixtures/simple.git",
 	}
@@ -1123,8 +1127,7 @@ func TestClientParsePushRevision(t *testing.T) {
 			}
 			trackingRef, err := client.PushRevision(context.Background(), tt.branch)
 			if tt.wantError != nil {
-				var wantErrorAsGit *GitError
-				if errors.As(err, &wantErrorAsGit) {
+				if wantErrorAsGit, ok := errors.AsType[*GitError](err); ok {
 					var gitError *GitError
 					require.ErrorAs(t, err, &gitError)
 					assert.Equal(t, wantErrorAsGit.ExitCode, gitError.ExitCode)
@@ -2163,4 +2166,254 @@ func createMockedCommandContext(t *testing.T, commands mockedCommands) commandCt
 		cmd.Args = append(cmd.Args, args...)
 		return cmd
 	}
+}
+
+func TestClientRemoteURL(t *testing.T) {
+	tests := []struct {
+		name          string
+		cmdExitStatus int
+		cmdStdout     string
+		cmdStderr     string
+		wantCmdArgs   string
+		wantURL       string
+		wantErrorMsg  string
+	}{
+		{
+			name:        "returns remote URL",
+			cmdStdout:   "https://github.com/monalisa/skills-repo.git\n",
+			wantCmdArgs: "path/to/git remote get-url -- origin",
+			wantURL:     "https://github.com/monalisa/skills-repo.git",
+		},
+		{
+			name:          "git error",
+			cmdExitStatus: 1,
+			cmdStderr:     "fatal: No such remote 'nonexistent'",
+			wantCmdArgs:   "path/to/git remote get-url -- nonexistent",
+			wantErrorMsg:  "failed to run git: fatal: No such remote 'nonexistent'",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd, cmdCtx := createCommandContext(t, tt.cmdExitStatus, tt.cmdStdout, tt.cmdStderr)
+			client := Client{
+				GitPath:        "path/to/git",
+				commandContext: cmdCtx,
+			}
+			remoteName := "origin"
+			if tt.wantErrorMsg != "" {
+				remoteName = "nonexistent"
+			}
+			url, err := client.RemoteURL(context.Background(), remoteName)
+			assert.Equal(t, tt.wantCmdArgs, strings.Join(cmd.Args[3:], " "))
+			if tt.wantErrorMsg == "" {
+				assert.NoError(t, err)
+				assert.Equal(t, tt.wantURL, url)
+			} else {
+				assert.EqualError(t, err, tt.wantErrorMsg)
+			}
+		})
+	}
+
+	// Covers the early return in RemoteURL when Command() itself fails.
+	// (e.g. git binary not resolvable).
+	t.Run("returns error when git has a fatal error", func(t *testing.T) {
+		t.Setenv("PATH", "")
+		client := Client{}
+		_, err := client.RemoteURL(context.Background(), "origin")
+		assert.Error(t, err)
+	})
+}
+
+func TestClientIsIgnored(t *testing.T) {
+	tests := []struct {
+		name          string
+		cmdExitStatus int
+		cmdStdout     string
+		cmdStderr     string
+		wantCmdArgs   string
+		wantIgnored   bool
+		wantErr       bool
+	}{
+		{
+			name:        "path is ignored",
+			wantCmdArgs: "path/to/git check-ignore -q -- .github/skills",
+			wantIgnored: true,
+		},
+		{
+			name:          "path is not ignored",
+			cmdExitStatus: 1,
+			wantCmdArgs:   "path/to/git check-ignore -q -- .github/skills",
+			wantIgnored:   false,
+		},
+		{
+			name:          "fatal git error",
+			cmdExitStatus: 128,
+			cmdStderr:     "fatal: not a git repository",
+			wantCmdArgs:   "path/to/git check-ignore -q -- .github/skills",
+			wantIgnored:   false,
+			wantErr:       true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd, cmdCtx := createCommandContext(t, tt.cmdExitStatus, tt.cmdStdout, tt.cmdStderr)
+			client := Client{
+				GitPath:        "path/to/git",
+				commandContext: cmdCtx,
+			}
+			ignored, err := client.IsIgnored(context.Background(), ".github/skills")
+			assert.Equal(t, tt.wantCmdArgs, strings.Join(cmd.Args[3:], " "))
+			assert.Equal(t, tt.wantIgnored, ignored)
+			if tt.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+
+	// Covers the early return in IsIgnored when Command() itself fails
+	// (e.g. git binary not resolvable).
+	t.Run("returns error when git has a fatal error", func(t *testing.T) {
+		t.Setenv("PATH", "")
+		client := Client{}
+		ignored, err := client.IsIgnored(context.Background(), ".github/skills")
+		assert.False(t, ignored)
+		assert.Error(t, err)
+	})
+}
+
+func TestShortSHA(t *testing.T) {
+	assert.Equal(t, "abc123de", ShortSHA("abc123def456789"))
+	assert.Equal(t, "short", ShortSHA("short"))
+}
+
+func TestParseWorktrees(t *testing.T) {
+	tests := []struct {
+		name string
+		out  string
+		want []Worktree
+	}{
+		{
+			name: "empty output",
+			out:  "",
+			want: nil,
+		},
+		{
+			name: "single worktree",
+			out: heredoc.Doc(`
+				worktree /path/to/main
+				HEAD abc123
+				branch refs/heads/main
+			`),
+			want: []Worktree{
+				{Path: "/path/to/main", Ref: "refs/heads/main"},
+			},
+		},
+		{
+			name: "multiple worktrees",
+			out: heredoc.Doc(`
+				worktree /path/to/main
+				HEAD abc123
+				branch refs/heads/main
+
+				worktree /path/to/feature-wt
+				HEAD def456
+				branch refs/heads/feature
+			`),
+			want: []Worktree{
+				{Path: "/path/to/main", Ref: "refs/heads/main"},
+				{Path: "/path/to/feature-wt", Ref: "refs/heads/feature"},
+			},
+		},
+		{
+			name: "detached HEAD has no branch",
+			out: heredoc.Doc(`
+				worktree /path/to/main
+				HEAD abc123
+				branch refs/heads/main
+
+				worktree /path/to/detached
+				HEAD def456
+				detached
+			`),
+			want: []Worktree{
+				{Path: "/path/to/main", Ref: "refs/heads/main"},
+				{Path: "/path/to/detached", Ref: ""},
+			},
+		},
+		{
+			name: "no trailing blank line",
+			out:  "worktree /path/to/main\nHEAD abc123\nbranch refs/heads/main",
+			want: []Worktree{
+				{Path: "/path/to/main", Ref: "refs/heads/main"},
+			},
+		},
+		{
+			name: "bare main worktree has no branch",
+			out: heredoc.Doc(`
+				worktree /path/to/bare
+				bare
+
+				worktree /path/to/feature-wt
+				HEAD def456
+				branch refs/heads/feature
+			`),
+			want: []Worktree{
+				{Path: "/path/to/bare", Ref: ""},
+				{Path: "/path/to/feature-wt", Ref: "refs/heads/feature"},
+			},
+		},
+		{
+			name: "prunable worktree with spaces and windows line endings",
+			out:  "worktree /path/to/main\r\nHEAD abc123\r\nbranch refs/heads/main\r\n\r\nworktree /path/to/feature work\r\nHEAD def456\r\nbranch refs/heads/feature/one\r\nprunable gitdir file points to non-existent location\r\n",
+			want: []Worktree{
+				{Path: "/path/to/main", Ref: "refs/heads/main"},
+				{Path: "/path/to/feature work", Ref: "refs/heads/feature/one", Prunable: true},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := parseWorktrees([]byte(tt.out))
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestWorktreeForBranch(t *testing.T) {
+	worktrees := []Worktree{
+		{Path: "/path/to/main", Ref: "refs/heads/main"},
+		{Path: "/path/to/feature", Ref: "refs/heads/feature/one"},
+	}
+
+	assert.Equal(t, &worktrees[1], WorktreeForBranch(worktrees, "feature/one"))
+	assert.Nil(t, WorktreeForBranch(worktrees, "feature"))
+	assert.Nil(t, WorktreeForBranch(worktrees, "missing"))
+}
+
+func TestClientWorktreeRemove(t *testing.T) {
+	cmd, cmdCtx := createCommandContext(t, 0, "", "")
+	client := Client{
+		GitPath:        "path/to/git",
+		commandContext: cmdCtx,
+	}
+
+	err := client.WorktreeRemove(context.Background(), "-feature")
+
+	require.NoError(t, err)
+	assert.Equal(t, "path/to/git worktree remove -- -feature", strings.Join(cmd.Args[3:], " "))
+}
+
+func TestClientWorktreePrune(t *testing.T) {
+	cmd, cmdCtx := createCommandContext(t, 0, "", "")
+	client := Client{
+		GitPath:        "path/to/git",
+		commandContext: cmdCtx,
+	}
+
+	err := client.WorktreePrune(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, "path/to/git worktree prune", strings.Join(cmd.Args[3:], " "))
 }
